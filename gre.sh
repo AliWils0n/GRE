@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Optimized GRE Relay with Selective Port / Port-Range Forwarding, MSS Fix, BBR & Offload Tuning
+# Optimized GRE Relay with Selective Port / Port-Range Forwarding, MSS Fix, Cubic & Queue Tuning
 # Usage:
 #   Setup:     sudo bash gre.sh
 #   Uninstall: sudo bash gre.sh --uninstall
@@ -32,9 +32,7 @@ cleanup_all() {
     set +e
     while ipt -t nat -D PREROUTING -m comment --comment "$OWNER" -j VGS_DNAT 2>/dev/null; do :; done
     while ipt -t nat -D POSTROUTING -m comment --comment "$OWNER" -j VGS_SNAT 2>/dev/null; do :; done
-    while ipt -t mangle -D PREROUTING -m comment --comment "$OWNER" -j VGS_MSS 2>/dev/null; do :; done
     while ipt -t mangle -D FORWARD -m comment --comment "$OWNER" -j VGS_MSS 2>/dev/null; do :; done
-    while ipt -t mangle -D OUTPUT -m comment --comment "$OWNER" -j VGS_MSS 2>/dev/null; do :; done
     while ipt -t mangle -D POSTROUTING -m comment --comment "$OWNER" -j VGS_MSS 2>/dev/null; do :; done
 
     ipt -t nat -F VGS_DNAT 2>/dev/null; ipt -t nat -X VGS_DNAT 2>/dev/null
@@ -71,8 +69,6 @@ done
 exec 9>/run/gre-simple.lock
 flock -n 9 || die 'Another setup is running.'
 
-[[ ! -e /sys/class/net/wilson-gre ]] || die 'Stop/uninstall Wilson GRE first. Do not run both versions together.'
-[[ ! -e /etc/systemd/system/wilson-gre.service ]] || die 'Uninstall the Wilson GRE service first so it cannot return at boot.'
 [[ ! -e /sys/class/net/$TUN ]] || die "$TUN already exists; run '$0 --uninstall' first."
 
 for pair in 'nat VGS_DNAT' 'nat VGS_SNAT' 'mangle VGS_MSS'; do
@@ -83,7 +79,7 @@ for pair in 'nat VGS_DNAT' 'nat VGS_SNAT' 'mangle VGS_MSS'; do
     fi
 done
 
-printf '\n=== Optimized GRE | Selective Ports & Ranges | MTU %s / MSS %s ===\n' "$MTU" "$MSS"
+printf '\n=== Optimized GRE | Low Overhead | MTU %s / MSS %s ===\n' "$MTU" "$MSS"
 read -r -p '1 = IRAN, 2 = FOREIGN: ' LOCATION </dev/tty
 [[ $LOCATION == 1 || $LOCATION == 2 ]] || die 'Choose 1 or 2.'
 
@@ -104,10 +100,10 @@ if [[ $LOCATION == 1 ]]; then
     BIND_MODE=${BIND_MODE:-1}
     [[ $BIND_MODE == 1 || $BIND_MODE == 2 ]] || die 'Choose 1 or 2.'
 
-    read -r -p 'Ports/Ranges to tunnel (e.g. 8443,19000:19100) [8443,19000:19100]: ' TUNNEL_PORTS </dev/tty
-    TUNNEL_PORTS=${TUNNEL_PORTS:-8443,19000:19100}
+    read -r -p 'Ports/Ranges to tunnel (e.g. 9090,7070,2096): ' TUNNEL_PORTS </dev/tty
+    TUNNEL_PORTS=${TUNNEL_PORTS:-9090,7070,2096}
     TUNNEL_PORTS=${TUNNEL_PORTS// /}
-    [[ $TUNNEL_PORTS =~ ^[1-9][0-9]*(:[1-9][0-9]*)?(,[1-9][0-9]*(:[1-9][0-9]*)?)*$ ]] || die 'Invalid port list. Use comma-separated ports or ranges (e.g. 443,8443,19000:19100).'
+    [[ $TUNNEL_PORTS =~ ^[1-9][0-9]*(:[1-9][0-9]*)?(,[1-9][0-9]*(:[1-9][0-9]*)?)*$ ]] || die 'Invalid port list.'
     IFS=, read -r -a TPORTS <<< "$TUNNEL_PORTS"
     slot_count=0
     for item in "${TPORTS[@]}"; do
@@ -123,20 +119,14 @@ if [[ $LOCATION == 1 ]]; then
             slot_count=$((slot_count + 1))
         fi
     done
-    ((slot_count <= 15)) || die 'Too many ports/ranges for a single multiport rule (max 15 slots; each range uses 2 slots).'
+    ((slot_count <= 15)) || die 'Too many ports/ranges for a single multiport rule.'
 
     read -r -p 'Protected SSH/admin ports, comma-separated [22]: ' MANAGEMENT </dev/tty
     MANAGEMENT=${MANAGEMENT:-22}
     MANAGEMENT=${MANAGEMENT// /}
     [[ $MANAGEMENT =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]] || die 'Invalid management port list.'
     IFS=, read -r -a ADMIN <<< "$MANAGEMENT"
-    for p in "${ADMIN[@]}"; do
-        [[ ${#p} -le 5 ]] && ((p>=1 && p<=65535)) || die "Invalid admin port: $p"
-    done
-    [[ ,$MANAGEMENT, == *,22,* ]] || die 'Include port 22 and every custom SSH/admin port.'
-    if [[ -n ${SSH_CONNECTION:-} ]]; then
-        [[ ,$MANAGEMENT, == *,${SSH_CONNECTION##* },* ]] || die 'Current SSH port is missing from protected ports.'
-    fi
+    [[ ,$MANAGEMENT, == *,22,* ]] || die 'Include port 22.'
 else
     LOCAL=$IP_FOREIGN; PEER=$IP_IRAN; INNER=10.200.200.1; OTHER=10.200.200.2
 fi
@@ -156,7 +146,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 TX=1
 
-# 1. Load GRE kernel module & apply sysctl network optimizations
+# 1. Load GRE kernel module & apply low-overhead sysctl optimizations (Cubic instead of BBR)
 modprobe ip_gre 2>/dev/null || true
 sysctl -w net.ipv4.ip_forward=1 >/dev/null
 sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null
@@ -165,14 +155,11 @@ sysctl -w net.ipv4.conf."$WAN".rp_filter=0 >/dev/null
 sysctl -w net.ipv4.tcp_mtu_probing=1 >/dev/null 2>&1 || true
 sysctl -w net.ipv4.tcp_sack=1 >/dev/null 2>&1 || true
 sysctl -w net.ipv4.tcp_window_scaling=1 >/dev/null 2>&1 || true
-if sysctl net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -q bbr; then
-    sysctl -w net.core.default_qdisc=fq >/dev/null 2>&1 || true
-    sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1 || true
-fi
+sysctl -w net.ipv4.tcp_congestion_control=cubic >/dev/null 2>&1 || true
 
-# 2. Disable NIC packet coalescing (GRO/GSO/TSO) to prevent >MTU oversized packets & SACK storms
+# 2. Keep hardware NIC offloads ON to prevent micro-packet overhead
 if command -v ethtool >/dev/null 2>&1; then
-    ethtool -K "$WAN" gro off gso off tso off 2>/dev/null || true
+    ethtool -K "$WAN" gro on gso on tso on 2>/dev/null || true
 fi
 
 # 3. Create iptables chains
@@ -180,25 +167,19 @@ ipt -t nat -N VGS_DNAT
 ipt -t nat -N VGS_SNAT
 ipt -t mangle -N VGS_MSS
 
-# 4. Create GRE Interface
+# 4. Create GRE Interface with larger txqueuelen (10000) to prevent packet drops
 ip link add name "$TUN" type gre local "$LOCAL" remote "$PEER" ttl 255
 ip link set dev "$TUN" alias "$OWNER"
 ip addr add "$INNER/30" dev "$TUN"
-ip link set dev "$TUN" mtu "$MTU"
+ip link set dev "$TUN" mtu "$MTU" txqueuelen 10000
 ip link set dev "$TUN" up
 sysctl -w net.ipv4.conf."$TUN".rp_filter=0 >/dev/null
 
-if command -v ethtool >/dev/null 2>&1; then
-    ethtool -K "$TUN" gro off gso off tso off 2>/dev/null || true
-fi
-
-# 5. Bidirectional MSS Clamping
+# 5. Clean Bidirectional MSS Clamping (Only on FORWARD & POSTROUTING)
 ipt -t mangle -A VGS_MSS -i "$TUN" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$MSS"
 ipt -t mangle -A VGS_MSS -o "$TUN" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$MSS"
 
-ipt -t mangle -A PREROUTING -m comment --comment "$OWNER" -j VGS_MSS
 ipt -t mangle -A FORWARD -m comment --comment "$OWNER" -j VGS_MSS
-ipt -t mangle -A OUTPUT -m comment --comment "$OWNER" -j VGS_MSS
 ipt -t mangle -A POSTROUTING -m comment --comment "$OWNER" -j VGS_MSS
 
 # 6. NAT & Port Forwarding Rules (IRAN Node)
@@ -223,7 +204,7 @@ fi
 
 TX=0
 printf '\n============================================================\n'
-printf 'SUCCESS: Configured %s -> %s (MTU %s, MSS %s)\n' "$INNER" "$OTHER" "$MTU" "$MSS"
+printf 'SUCCESS: Configured %s -> %s (MTU %s, MSS %s, Cubic, qlen 10000)\n' "$INNER" "$OTHER" "$MTU" "$MSS"
 printf 'Test connectivity: ping -c 3 %s\n' "$OTHER"
 if [[ $LOCATION == 1 ]]; then
     printf 'Forwarded TCP/UDP Ports : %s\n' "$TUNNEL_PORTS"
