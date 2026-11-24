@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Optimized GRE Relay with Selective Port / Port-Range Forwarding, MSS Fix, Cubic & Queue Tuning
+# Optimized GRE Relay (TCP-Only, Anti-Retransmission, Zero-Loop, MTU 1420 / MSS 1340)
 # Usage:
 #   Setup:     sudo bash gre.sh
 #   Uninstall: sudo bash gre.sh --uninstall
@@ -11,7 +11,7 @@ export LC_ALL=C
 TUN=vatan-m2
 OWNER=gre-simple-v1
 MTU=1420
-MSS=1360
+MSS=1340
 TX=0
 
 ipt() { iptables -w 10 "$@"; }
@@ -32,11 +32,13 @@ cleanup_all() {
     set +e
     while ipt -t nat -D PREROUTING -m comment --comment "$OWNER" -j VGS_DNAT 2>/dev/null; do :; done
     while ipt -t nat -D POSTROUTING -m comment --comment "$OWNER" -j VGS_SNAT 2>/dev/null; do :; done
+    while ipt -t mangle -D PREROUTING -m comment --comment "$OWNER" -j VGS_DROP 2>/dev/null; do :; done
     while ipt -t mangle -D FORWARD -m comment --comment "$OWNER" -j VGS_MSS 2>/dev/null; do :; done
     while ipt -t mangle -D POSTROUTING -m comment --comment "$OWNER" -j VGS_MSS 2>/dev/null; do :; done
 
     ipt -t nat -F VGS_DNAT 2>/dev/null; ipt -t nat -X VGS_DNAT 2>/dev/null
     ipt -t nat -F VGS_SNAT 2>/dev/null; ipt -t nat -X VGS_SNAT 2>/dev/null
+    ipt -t mangle -F VGS_DROP 2>/dev/null; ipt -t mangle -X VGS_DROP 2>/dev/null
     ipt -t mangle -F VGS_MSS 2>/dev/null; ipt -t mangle -X VGS_MSS 2>/dev/null
 
     if ip link show "$TUN" >/dev/null 2>&1; then
@@ -71,7 +73,7 @@ flock -n 9 || die 'Another setup is running.'
 
 [[ ! -e /sys/class/net/$TUN ]] || die "$TUN already exists; run '$0 --uninstall' first."
 
-for pair in 'nat VGS_DNAT' 'nat VGS_SNAT' 'mangle VGS_MSS'; do
+for pair in 'nat VGS_DNAT' 'nat VGS_SNAT' 'mangle VGS_MSS' 'mangle VGS_DROP'; do
     read -r table chain <<< "$pair"
     ipt -t "$table" -S >/dev/null
     if ipt -t "$table" -S "$chain" >/dev/null 2>&1; then
@@ -79,7 +81,7 @@ for pair in 'nat VGS_DNAT' 'nat VGS_SNAT' 'mangle VGS_MSS'; do
     fi
 done
 
-printf '\n=== Optimized GRE | Low Overhead | MTU %s / MSS %s ===\n' "$MTU" "$MSS"
+printf '\n=== Optimized GRE (TCP-Only) | Zero-Loop | MTU %s / MSS %s ===\n' "$MTU" "$MSS"
 read -r -p '1 = IRAN, 2 = FOREIGN: ' LOCATION </dev/tty
 [[ $LOCATION == 1 || $LOCATION == 2 ]] || die 'Choose 1 or 2.'
 
@@ -96,11 +98,11 @@ if [[ $LOCATION == 1 ]]; then
     CLIENT=${CLIENT:-5.159.54.221}
     ipv4 "$CLIENT" || die 'Invalid client-facing IP.'
 
-    read -r -p 'Forward ports on BOTH local IPs or ONLY client IP? (1 = Both IPs [Safe], 2 = Only Client IP) [1]: ' BIND_MODE </dev/tty
-    BIND_MODE=${BIND_MODE:-1}
+    read -r -p 'Forward ports on ONLY client IP or BOTH local IPs? (2 = Only Client IP [Recommended], 1 = Both IPs) [2]: ' BIND_MODE </dev/tty
+    BIND_MODE=${BIND_MODE:-2}
     [[ $BIND_MODE == 1 || $BIND_MODE == 2 ]] || die 'Choose 1 or 2.'
 
-    read -r -p 'Ports/Ranges to tunnel (e.g. 9090,7070,2096): ' TUNNEL_PORTS </dev/tty
+    read -r -p 'TCP Ports/Ranges to tunnel (e.g. 9090,7070,2096): ' TUNNEL_PORTS </dev/tty
     TUNNEL_PORTS=${TUNNEL_PORTS:-9090,7070,2096}
     TUNNEL_PORTS=${TUNNEL_PORTS// /}
     [[ $TUNNEL_PORTS =~ ^[1-9][0-9]*(:[1-9][0-9]*)?(,[1-9][0-9]*(:[1-9][0-9]*)?)*$ ]] || die 'Invalid port list.'
@@ -146,7 +148,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 TX=1
 
-# 1. Load GRE kernel module & apply low-overhead sysctl optimizations (Cubic instead of BBR)
+# 1. Load GRE kernel module & apply anti-retransmission sysctl settings
 modprobe ip_gre 2>/dev/null || true
 sysctl -w net.ipv4.ip_forward=1 >/dev/null
 sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null
@@ -156,58 +158,63 @@ sysctl -w net.ipv4.tcp_mtu_probing=1 >/dev/null 2>&1 || true
 sysctl -w net.ipv4.tcp_sack=1 >/dev/null 2>&1 || true
 sysctl -w net.ipv4.tcp_window_scaling=1 >/dev/null 2>&1 || true
 sysctl -w net.ipv4.tcp_congestion_control=cubic >/dev/null 2>&1 || true
+sysctl -w net.netfilter.nf_conntrack_tcp_be_liberal=1 >/dev/null 2>&1 || true
 
-# 2. Keep hardware NIC offloads ON to prevent micro-packet overhead
+# 2. Disable hardware NIC offloads to prevent super-packet fragmentation inside GRE
 if command -v ethtool >/dev/null 2>&1; then
-    ethtool -K "$WAN" gro on gso on tso on 2>/dev/null || true
+    ethtool -K "$WAN" gro off gso off tso off 2>/dev/null || true
 fi
 
 # 3. Create iptables chains
 ipt -t nat -N VGS_DNAT
 ipt -t nat -N VGS_SNAT
 ipt -t mangle -N VGS_MSS
+ipt -t mangle -N VGS_DROP
 
-# 4. Create GRE Interface with larger txqueuelen (10000) to prevent packet drops
+# 4. Create GRE Interface with optimized queue
 ip link add name "$TUN" type gre local "$LOCAL" remote "$PEER" ttl 255
 ip link set dev "$TUN" alias "$OWNER"
 ip addr add "$INNER/30" dev "$TUN"
-ip link set dev "$TUN" mtu "$MTU" txqueuelen 10000
+ip link set dev "$TUN" mtu "$MTU" txqueuelen 5000
 ip link set dev "$TUN" up
 sysctl -w net.ipv4.conf."$TUN".rp_filter=0 >/dev/null
 
-# 5. Clean Bidirectional MSS Clamping (Only on FORWARD & POSTROUTING)
+# 5. Drop INVALID packets early & apply single-pass Bidirectional MSS Clamping
+ipt -t mangle -A VGS_DROP -m conntrack --ctstate INVALID -j DROP
+ipt -t mangle -A PREROUTING -m comment --comment "$OWNER" -j VGS_DROP
+
 ipt -t mangle -A VGS_MSS -i "$TUN" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$MSS"
 ipt -t mangle -A VGS_MSS -o "$TUN" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$MSS"
-
 ipt -t mangle -A FORWARD -m comment --comment "$OWNER" -j VGS_MSS
-ipt -t mangle -A POSTROUTING -m comment --comment "$OWNER" -j VGS_MSS
 
-# 6. NAT & Port Forwarding Rules (IRAN Node)
+# 6. TCP-Only NAT & Port Forwarding Rules (IRAN Node)
 if [[ $LOCATION == 1 ]]; then
-    for proto in tcp udp; do
-        for p in "${ADMIN[@]}"; do
-            ipt -t nat -A VGS_DNAT -p "$proto" --dport "$p" -j RETURN
-        done
+    # Prevent any packet coming from foreign server from looping back into tunnel
+    ipt -t nat -A VGS_DNAT -s "$PEER" -j RETURN
 
-        if [[ $BIND_MODE == 2 ]]; then
-            ipt -t nat -A VGS_DNAT -d "$CLIENT" -p "$proto" -m multiport --dports "$TUNNEL_PORTS" -j DNAT --to-destination "$OTHER"
-        else
-            ipt -t nat -A VGS_DNAT -d "$CLIENT" -p "$proto" -m multiport --dports "$TUNNEL_PORTS" -j DNAT --to-destination "$OTHER"
-            ipt -t nat -A VGS_DNAT -i "$WAN" -m addrtype --dst-type LOCAL -p "$proto" -m multiport --dports "$TUNNEL_PORTS" -j DNAT --to-destination "$OTHER"
-        fi
+    # Protect SSH & Admin ports
+    for p in "${ADMIN[@]}"; do
+        ipt -t nat -A VGS_DNAT -p tcp --dport "$p" -j RETURN
     done
 
-    ipt -t nat -A VGS_SNAT -o "$TUN" -d "$OTHER" -m conntrack --ctstate DNAT -j SNAT --to-source "$INNER"
+    # Forward ONLY TCP traffic (UDP is dropped/ignored to save bandwidth)
+    if [[ $BIND_MODE == 2 ]]; then
+        ipt -t nat -A VGS_DNAT -i "$WAN" -d "$CLIENT" -p tcp -m multiport --dports "$TUNNEL_PORTS" -j DNAT --to-destination "$OTHER"
+    else
+        ipt -t nat -A VGS_DNAT -i "$WAN" -m addrtype --dst-type LOCAL -p tcp -m multiport --dports "$TUNNEL_PORTS" -j DNAT --to-destination "$OTHER"
+    fi
+
+    ipt -t nat -A VGS_SNAT -o "$TUN" -d "$OTHER" -p tcp -m conntrack --ctstate DNAT -j SNAT --to-source "$INNER"
     ipt -t nat -A PREROUTING -m comment --comment "$OWNER" -j VGS_DNAT
     ipt -t nat -A POSTROUTING -m comment --comment "$OWNER" -j VGS_SNAT
 fi
 
 TX=0
 printf '\n============================================================\n'
-printf 'SUCCESS: Configured %s -> %s (MTU %s, MSS %s, Cubic, qlen 10000)\n' "$INNER" "$OTHER" "$MTU" "$MSS"
+printf 'SUCCESS: Configured %s -> %s (TCP-Only, MTU %s, MSS %s)\n' "$INNER" "$OTHER" "$MTU" "$MSS"
 printf 'Test connectivity: ping -c 3 %s\n' "$OTHER"
 if [[ $LOCATION == 1 ]]; then
-    printf 'Forwarded TCP/UDP Ports : %s\n' "$TUNNEL_PORTS"
+    printf 'Forwarded TCP Ports     : %s\n' "$TUNNEL_PORTS"
     printf 'Protected Admin Ports   : %s\n' "$MANAGEMENT"
 fi
 printf 'To remove tunnel later  : sudo bash %s --uninstall\n' "$0"
