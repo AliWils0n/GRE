@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Optimized GRE Relay (TCP-Only, Anti-Retransmission, Zero-Loop, MTU 1420 / MSS 1340)
+# Optimized GRE Relay (TCP-Only, Anti-Retransmission, Zero-Loop, Low-CPU, Persistent-Ready)
 # Usage:
 #   Setup:     sudo bash gre.sh
 #   Uninstall: sudo bash gre.sh --uninstall
@@ -81,7 +81,7 @@ for pair in 'nat VGS_DNAT' 'nat VGS_SNAT' 'mangle VGS_MSS' 'mangle VGS_DROP'; do
     fi
 done
 
-printf '\n=== Optimized GRE (TCP-Only) | Zero-Loop | MTU %s / MSS %s ===\n' "$MTU" "$MSS"
+printf '\n=== Optimized GRE (TCP-Only) | Zero-Loop | Low-CPU | MTU %s / MSS %s ===\n' "$MTU" "$MSS"
 read -r -p '1 = IRAN, 2 = FOREIGN: ' LOCATION </dev/tty
 [[ $LOCATION == 1 || $LOCATION == 2 ]] || die 'Choose 1 or 2.'
 
@@ -113,11 +113,9 @@ if [[ $LOCATION == 1 ]]; then
             p1=${item%:*}
             p2=${item#*:}
             ((p1>=1 && p1<=65535 && p2>=1 && p2<=65535 && p1<p2)) || die "Invalid port range: $item"
-            (( !(22>=p1 && 22<=p2) )) || die 'Port range cannot include SSH port 22!'
             slot_count=$((slot_count + 2))
         else
             ((item>=1 && item<=65535)) || die "Invalid tunnel port: $item"
-            ((item!=22)) || die 'Cannot tunnel SSH port 22!'
             slot_count=$((slot_count + 1))
         fi
     done
@@ -128,7 +126,20 @@ if [[ $LOCATION == 1 ]]; then
     MANAGEMENT=${MANAGEMENT// /}
     [[ $MANAGEMENT =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]] || die 'Invalid management port list.'
     IFS=, read -r -a ADMIN <<< "$MANAGEMENT"
-    [[ ,$MANAGEMENT, == *,22,* ]] || die 'Include port 22.'
+
+    # Prevent overlap between admin ports and tunnel ports
+    for admin_p in "${ADMIN[@]}"; do
+        ((admin_p>=1 && admin_p<=65535)) || die "Invalid admin port: $admin_p"
+        for t_item in "${TPORTS[@]}"; do
+            if [[ $t_item == *:* ]]; then
+                p1=${t_item%:*}
+                p2=${t_item#*:}
+                (( !(admin_p >= p1 && admin_p <= p2) )) || die "Admin port $admin_p overlaps with tunnel range $t_item"
+            else
+                (( admin_p != t_item )) || die "Admin port $admin_p cannot also be in tunnel ports!"
+            fi
+        done
+    done
 else
     LOCAL=$IP_FOREIGN; PEER=$IP_IRAN; INNER=10.200.200.1; OTHER=10.200.200.2
 fi
@@ -160,24 +171,25 @@ sysctl -w net.ipv4.tcp_window_scaling=1 >/dev/null 2>&1 || true
 sysctl -w net.ipv4.tcp_congestion_control=cubic >/dev/null 2>&1 || true
 sysctl -w net.netfilter.nf_conntrack_tcp_be_liberal=1 >/dev/null 2>&1 || true
 
-# 2. Disable hardware NIC offloads to prevent super-packet fragmentation inside GRE
-if command -v ethtool >/dev/null 2>&1; then
-    ethtool -K "$WAN" gro off gso off tso off 2>/dev/null || true
-fi
-
-# 3. Create iptables chains
+# 2. Create iptables chains
 ipt -t nat -N VGS_DNAT
 ipt -t nat -N VGS_SNAT
 ipt -t mangle -N VGS_MSS
 ipt -t mangle -N VGS_DROP
 
-# 4. Create GRE Interface with optimized queue
+# 3. Create GRE Interface with optimized queue
 ip link add name "$TUN" type gre local "$LOCAL" remote "$PEER" ttl 255
 ip link set dev "$TUN" alias "$OWNER"
 ip addr add "$INNER/30" dev "$TUN"
 ip link set dev "$TUN" mtu "$MTU" txqueuelen 5000
 ip link set dev "$TUN" up
 sysctl -w net.ipv4.conf."$TUN".rp_filter=0 >/dev/null
+
+# 4. Keep WAN hardware offloads ON (low CPU) and disable ONLY on GRE interface
+if command -v ethtool >/dev/null 2>&1; then
+    ethtool -K "$WAN" gro on gso on tso on 2>/dev/null || true
+    ethtool -K "$TUN" gro off gso off tso off 2>/dev/null || true
+fi
 
 # 5. Drop INVALID packets early & apply single-pass Bidirectional MSS Clamping
 ipt -t mangle -A VGS_DROP -m conntrack --ctstate INVALID -j DROP
@@ -211,7 +223,7 @@ fi
 
 TX=0
 printf '\n============================================================\n'
-printf 'SUCCESS: Configured %s -> %s (TCP-Only, MTU %s, MSS %s)\n' "$INNER" "$OTHER" "$MTU" "$MSS"
+printf 'SUCCESS: Configured %s -> %s (TCP-Only, Low-CPU, MTU %s, MSS %s)\n' "$INNER" "$OTHER" "$MTU" "$MSS"
 printf 'Test connectivity: ping -c 3 %s\n' "$OTHER"
 if [[ $LOCATION == 1 ]]; then
     printf 'Forwarded TCP Ports     : %s\n' "$TUNNEL_PORTS"
